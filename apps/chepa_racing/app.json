@@ -50,7 +50,7 @@
     { "key": "map4Name", "label": "Map 4 name", "type": "choice", "default": "valet",
       "options": [["none", "-"], ["stock", "Stock"], ["valet", "Valet"], ["street", "Street"], ["s1", "Stage 1"], ["s2", "Stage 2"], ["s2p", "Stage 2+"], ["e30", "E30"], ["e40", "E40"], ["e50", "E50"], ["e85", "E85"], ["race", "Race"], ["track", "Track"]] },
 
-    { "key": "maxBoost", "label": "Engine max boost (end of the boost scale)", "type": "number", "unit": "bar", "default": 2.0, "reset": 1,
+    { "key": "maxBoost", "label": "Engine max boost (end of the boost scale)", "type": "number", "unit": "bar", "default": 3.0, "reset": 2,
       "steps": [1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25, 3.5, 3.75, 4.0, 4.25, 4.5, 4.75, 5.0] },
     { "key": "maxTorque", "label": "Engine max torque", "type": "number", "unit": "Nm", "default": 650,
       "steps": [500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 1000, 1050, 1100, 1150, 1200, 1250, 1300, 1350, 1400] },
