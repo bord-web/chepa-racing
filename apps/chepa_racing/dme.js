@@ -1,4 +1,6 @@
 'use strict';
+const fs = require('fs');
+const path = require('path');
 /**
  * dme.js - the engine unit's live values, from the DME (0x12) of the real car (the identifiers Live Data
  * shows, DME8FF_R), over the head unit's read-only diagnostic link (the one ethanol.js opens, one queue):
@@ -16,15 +18,38 @@
  *         then OBD 01 5A (relative), 01 49 (its own %: 14.5 at rest, 82 flat out). The car's own pedal signal
  *         (AcceleratorPedal) is no source: its value jumps while the pedal moves
  *
- * The DME gives no knock retard per cylinder, only their mean (554C), so that is the number to trust: while
- * it is 0 every cylinder's retard is 0, and otherwise the six always average to it. How it is shared out is an
- * estimate from the angles (of one reply, or within KNOCK_SPAN one a request): angle(i) = base + trim(i) -
- * retard(i), so retard(i) = mean(angle) + 554C + trim(i) - angle(i). trim(i), a cylinder's own offset, is learnt
- * while the DME takes nothing. Without the angles each cylinder shows the mean.
+ * The DME gives no knock retard per cylinder, only their mean (554C: MITTELW_ZYLIND_ZWSPAET_KR, the mean of the
+ * cylinders' own retards), so that is the number to trust: while it is 0 every cylinder's retard is 0. Each
+ * cylinder's own is read from its ignition angle (of one reply, or within KNOCK_SPAN one a request):
+ * angle(i) = base + trim(i) - retard(i), so retard(i) = mean(angle) + 554C + trim(i) - angle(i) (the six add up to
+ * six times 554C). trim(i), a cylinder's own offset, is learnt while the DME takes nothing, apart at light and at
+ * full load (they differ: on the S58 cylinder 6 is ~0.85 deg later at full load only): the mean of the first
+ * TRIM_FIRST replies of each, then slowly (TRIM_RATE) along; kept in dataDir/knock-trims.json, so a start of the app
+ * goes on from them. Only replies that show a retard pattern count (knock(): the engine burns, the angles held
+ * still, none earlier than the base), and a cylinder shows only what its angle shows: in that reply when the six
+ * hold no more than the DME's mean allows, else in two replies in a row (the smaller); never more than its own angle says (the owner's rule, 2026-11-27: a red tile, 5 deg, must be true; until
+ * then a share of an older moment times the mean now, and two replies' agreement scaled up to six times the mean, showed
+ * 6.4 and 5.8 deg where the angles said 1.6 and 3.8). Together never more than six times 554C (scaled down to it, never
+ * up). 554C comes in steps of 0.375 deg, so the real mean may be up to KR_HALF more: the bound is six times that, and
+ * a cylinder looking earlier than the base by up to KR_HALF is the step, not a mixed reply (all of them moved up by it;
+ * else the app showed 2.3 deg where the angle said 3.0, and threw out replies with two cylinders retarded). Through replies that tell nothing (shifts, cuts, coasting) the last ones stay for KNOCK_HOLD_MS; without
+ * them, or without the angles, each cylinder shows the mean (retardSure false: drawn dim).
  * Misfires: what each counter grew since the app first read it (a counter that went back started over).
  * The target: 4AB0 ends at 2560 hPa, so from the deviation of the same reply. Which way round the DME
  * counts it (target - actual, the usual, or actual - target) is learnt from 4AB0 while that is in its
  * range; without 4536, 4AB0 (none at its end).
+ *
+ * BATCH: every value in ONE request (20 identifiers), the next right after the reply. On the car (S58, 2026-11-25) the
+ * head unit's link takes one request at a time, about every 200 ms (4.7 a second) whatever its length, and the
+ * DME answers 20 identifiers in 30-45 ms: so one request with everything gives every value ~4.5 times a second
+ * (before: boost 2.3/s, knock 1.9/s, temperatures every 7-14 s). The pedal (5814) stays in the boost's request,
+ * 554C and the angles in one reply, the misfires in every request. A batch the DME refuses (one identifier it hasn't
+ * got): the GROUPS below are asked once each, that finds it. It is not given up (the owner's wish, 2026-11-25): the
+ * batches go on without it, every RETRY_EVERY-th (about once a second) with it again, and when that one is refused
+ * it goes again at once without it, so nothing is lost; meanwhile its last value stays on screen (the pedal's
+ * not: a pedal stuck at its last value would keep a pull going; it has its own next sources). Refused
+ * MULTI_FAILS times all the same, or no answer to it while a group answers: the GROUPS take over for
+ * MULTI_RETRY_MS, then the batch is tried again. ctx.batch === false: the GROUPS only (the tests of them).
  *
  * GROUPS are read on their own: each has its own request, pace and failures, so one that fails leaves the
  * others running. The pedal's 5814 comes along in the boost's request, as often as the boost and at no cost; the
@@ -34,28 +59,40 @@
  * PULL_TURNS: more of the knock, the misfire counters every second and read once more right after it, the
  * temperatures only when the link has time left. The link takes one request
  * at a time, so a request gets ASK_MS at most, and a group that
- * got no answer waits (HOLD_MS, doubling up to HOLD_MAX) while the others go on; when the DME answers again
+ * got no answer waits (HOLD_MS, doubling up to HOLD_MAX) while the others go on (the link busy, LINK_BUSY: BUSY_MS
+ * only, no miss, no quiet time: the request never reached the DME); when the DME answers again
  * they all go at once. A group whose several identifiers are refused in one request: each on its own (one
- * the DME hasn't got is found that way and left out for RETRY_MS once refused REFUSALS times in a row, a
- * single refusal may be another app's); refused that way MULTI_FAILS times while each answers alone, one a
+ * the DME hasn't got is found that way once refused REFUSALS times in a row, a single refusal may be another app's;
+ * as in the batch it is not given up: left out of the group's request, asked alone again every GROUP_RETRY_MS, its last
+ * value on screen meanwhile); refused that way MULTI_FAILS times while each answers alone, one a
  * request, several tried again after MULTI_RETRY_MS. No answer at all for QUIET_AFTER requests (asleep,
  * engine off): one request every QUIET_MS until it answers.
  * Below -45 deg C a temperature counts as no data (an unset sensor reads -48). Only while live() (the
- * car's own data, not the demo). Values older than their group's `stale` count as none.
+ * car's own data, not the demo). Values older than their group's `stale` count as none, but while no request gets
+ * through (no answer or the link busy, e.g. BMW's own scan of the car: ~12 s) the last ones stay, for LINK_HOLD_MS
+ * at most (values().old: drawn dim), as one the DME refuses does; never a pedal.
  *
  *   const dme = new Dme(ctx, () => !car.data().demo, () => eth._link());
- *   dme.values() -> { boost, target, iat, gearbox, pedal, pedalFrom, kr, angle[6], retard[6], misfire[6] } (bar / deg C / % / deg; null: none)
+ *   dme.values() -> { boost, target, iat, gearbox, pedal, pedalFrom, kr, angle[6], retard[6], retardSure, misfire[6],
+ *                     old: { boost, target, iat, gearbox, kr, misfire[6] } } (bar / deg C / % / deg; null: none; old: true for a
+ *                     value the DME refuses now, or not read while the link is down, shown with its last reading)
  *   dme.linked   -> the diagnostic link has been there (on a car, always; not in the emulator)
  *   dme.pulling(on)  a pull is running or not (pulls.js)
- *   dme.state()  -> { multi, rate, absent: ['580F', ...], said, notes, groups: [{ name, age, misses, why }] }  (the Developer logs page)
+ *   dme.state()  -> { mode: 'batch' | 'groups', batch (identifiers in it), multi, rate, absent: ['580F', ...], said,
+ *                     groups: [{ name, age, misses, why }] (the batch alone while it runs) }  (the tests)
  */
 const DME = 0x12;
 const ASK_MS = 1000;                     // a request not answered after this is missed
-const RETRY_MS = 60000;                  // an identifier the DME hasn't got: asked again after this
+const GROUP_RETRY_MS = 1000;             // the groups: one the DME refused, asked alone again this often (the batch: RETRY_EVERY)
 const REFUSALS = 2;
 const GONE = [0x11, 0x12, 0x31, 0x33, 0x7E, 0x7F];      // refusals that say it isn't there (not: busy, conditions)
 const HOLD_MS = 250;
 const HOLD_MAX = 5000;
+// the head unit's link turns the app away (another tester on it, BMW's own scan of the car: ~5.5 s a request of it): the
+// request never reached the DME, so it is no miss and brings no quiet time, only this pause, then again
+const LINK_BUSY = /TEMPORARILY_NOT_ACCEPTED|BUSY/;   // the transport's verdicts (not the DME's own 'busy', NRC 21)
+const BUSY_MS = 300;
+const LINK_HOLD_MS = 60000;              // nothing gets through: the last values stay on screen (dim) this long at most
 const QUIET_AFTER = 10;
 const QUIET_MS = 2000;
 const OBD_IAT = 0x0F;                    // OBD-II PID: intake air, while the DME gives no 580F
@@ -68,7 +105,17 @@ const MULTI_RETRY_MS = 30000;
 const KNOCK_SPAN = 1000;                 // ms: the angles and the mean retard count as one moment within this
 const KNOCK_NONE = 0.1;                  // deg: a mean retard under this is none (554C's step is 0.375)
 const TRIM_RATE = 0.05;                  // how fast a cylinder's own offset follows, per reply
-const NOTES = 8;
+const TRIM_FIRST = 20;                   // replies: a band's offsets are their mean till then, then TRIM_RATE
+const TRIM_SAVE_MS = 30000;              // the learnt offsets written to the file at most this often
+const TRIM_MAX = 5;                      // deg: an offset from the file beyond this is no offset (a broken file)
+const TRIM_HEAVY = 0.8;                  // bar: from this boost the offsets of full load are learnt and used (light ones below)
+const KNOCK_STEADY_MS = 700;             // ms: the angles of the reply before at most this old, or they can't be compared
+const KNOCK_JUMP = 2.5;                  // deg: the angles' mean moved more than this since the reply before: a change (shift, cut)
+const KNOCK_EARLY = 1.0;                 // deg: cylinders together earlier than the base by more than this: no retard pattern
+const SHARE_MIN = 0.3;                   // deg: less retard than this in two replies says nothing about who has it
+const KR_HALF = 0.1875;                  // deg: half of 554C's step (0.375): the DME's real mean may be this much more
+const KNOCK_HOLD_MS = 3000;              // ms: the cylinders' last confirmed retards stay this long through replies that tell nothing
+const FIRING_PEDAL = 5, FIRING_BOOST = 0.1;     // % / bar: the engine burns (not coasting): the angles tell the retard
 const CYL = 6;
 const ANGLES = [0x4A49, 0x4A4A, 0x4A4C, 0x4A4D, 0x4A4E, 0x4A4F];
 const MISFIRES = [0x4B23, 0x4B24, 0x4B25, 0x4B30, 0x4B31, 0x4B32];
@@ -106,6 +153,10 @@ const GROUPS = [
     { name: 'misfire', every: 5000, pullEvery: 1000, stale: 20000, ids: MISFIRES },
 ];
 // whose turn each request is; 'slow': the most overdue of the groups not named here
+// everything in one request (BATCH above): the boost with its pedal first, the knock's mean with the angles, then the slow ones
+const BATCH = [0x4205, 0x4536, 0x5814, 0x554C].concat(ANGLES, [0x580F, 0x4650, 0x4201, 0x4AB0], MISFIRES);
+const BATCH_PROBE = 5;                   // the batch unanswered this many times in a row: does a group alone get an answer?
+const RETRY_EVERY = 5;                   // an identifier the DME refused: in every 5th batch again (about once a second)
 const TURNS = ['boost', 'knock', 'boost', 'pedal', 'boost', 'knock', 'boost', 'slow', 'boost', 'knock', 'boost', 'pedal'];
 const PULL_TURNS = ['boost', 'knock', 'boost', 'knock', 'boost', 'misfire', 'boost', 'knock', 'boost', 'knock', 'boost', 'pedal'];
 const STALE = {};
@@ -136,23 +187,57 @@ class Dme {
         this.absent = {};                // did -> left out at (ms)
         this.refused = {};               // did -> refusals in a row
         this.groups = GROUPS.map((g) => Object.assign({ at: 0, hold: 0, misses: 0, why: '', okAt: 0, multi: null, multiFails: 0, multiAt: 0 }, g));
+        this.batch = ctx.batch !== false;   // everything in one request (false: the groups only)
+        this.batchG = { name: 'batch', ids: BATCH.slice(), at: 0, hold: 0, misses: 0, why: '', okAt: 0, refusals: 0 };
+        this.batchOff = 0;               // the groups have taken over until then (ms)
+        this.batchN = 0;                 // batches since one was refused: every RETRY_EVERY-th asks the refused ones again
         this.missed = 0;                 // requests in a row without an answer, of any group
+        this.downAt = 0;                 // since when no request gets through (0: the last one did)
         this.askedAt = 0; this.asked = null;     // when the last request went, and its group
         this.turn = 0;                   // the next of TURNS
         this.pull = false;
         this.mfBase = new Array(CYL).fill(null);
         this.devSign = 1;                // 4536 = target - actual (1) or actual - target (-1)
-        this.trim = null; this.trimT = 0; // each cylinder's own angle offset (deg), the reply it was last learnt from
+        this.trim = { light: null, heavy: null };   // each cylinder's own angle offset (deg), at light and at full load
+        this.trimN = { light: 0, heavy: 0 };         // replies each was learnt from
+        this.trimFile = ctx.dataDir ? path.join(ctx.dataDir, 'knock-trims.json') : null;
+        this.trimSavedAt = 0; this.trimDirty = false;
+        this.loadTrims();
+        this.knockPrev = null;           // the reply before: { t, mean (deg), r (each one's retard, or null: no pattern) }
+        this.cylR = null;                // each cylinder's retard its angle showed in two replies in a row: { r: [deg >= 0], t }
         this.obd = null; this.obdAt = 0; // intake air from OBD: { v, t }, not asked before (ms)
         this.obdPedal = null; this.obdPedalAt = 0; this.obdPedalI = 0;   // the pedal from OBD: { v, t, from }, the PID to ask
         this.linked = false;
         this.reads = 0; this.rateT = Date.now(); this.rate = 0;
-        this.said = ''; this.notes = [];
+        this.said = '';
         this.stopped = false;
         if (!ctx.noLoop) this.loop();
     }
 
     stop() { this.stopped = true; }
+
+    /** The offsets learnt before (the file), if they look right. */
+    loadTrims() {
+        if (!this.trimFile) return;
+        try {
+            const j = JSON.parse(fs.readFileSync(this.trimFile, 'utf8'));
+            ['light', 'heavy'].forEach((b) => {
+                const a = j[b], n = j.n && j.n[b];
+                if (!Array.isArray(a) || a.length !== CYL || !a.every((x) => typeof x === 'number' && isFinite(x) && Math.abs(x) <= TRIM_MAX)) return;
+                this.trim[b] = a.slice(); this.trimN[b] = typeof n === 'number' && n > 0 ? n : TRIM_FIRST;
+            });
+            this.log.info('dme: knock offsets from the last drives (light ' + this.trimN.light + ', full load ' + this.trimN.heavy + ' replies)');
+        } catch (e) { /* none yet */ }
+    }
+
+    /** The learnt offsets to the file (now and then, not every reply). */
+    saveTrims(now) {
+        if (!this.trimFile || !this.trimDirty || now - this.trimSavedAt < TRIM_SAVE_MS) return;
+        this.trimSavedAt = now; this.trimDirty = false;
+        const r = (a) => a && a.map((x) => Math.round(x * 1000) / 1000);
+        const text = JSON.stringify({ light: r(this.trim.light), heavy: r(this.trim.heavy), n: this.trimN, t: now });
+        fs.writeFile(this.trimFile, text, (e) => { if (e) this.log.warn('dme: knock offsets: ' + e.message); });
+    }
 
     /** Several identifiers a request: true, false (a group reads one a request), null (not known yet). */
     get multi() {
@@ -160,12 +245,10 @@ class Dme {
         return m.indexOf(false) >= 0 ? false : m.indexOf(true) >= 0 ? true : null;
     }
 
-    /** Log what happens once per change (not every poll); the last NOTES are kept for the Developer logs page. */
+    /** Log what happens once per change (not every poll). */
     note(s) {
         if (s === this.said) return;
         this.said = s; this.log.info('dme: ' + s);
-        this.notes.push([Date.now(), s]);
-        if (this.notes.length > NOTES) this.notes.shift();
     }
 
     async loop() {
@@ -184,12 +267,21 @@ class Dme {
         this.linked = true;
         const now = Date.now();
         if (this.missed >= QUIET_AFTER && now - this.askedAt < QUIET_MS) return QUIET_MS - (now - this.askedAt);
-        const { g, due, turn } = this.next(now);
-        if (due > now) return Math.min(500, due - now);
-        g.at = now; this.askedAt = now; this.asked = g; this.turn = turn;
-        await this.ask(link, g);
-        if (g.name === 'intake') await this.askObd(link);
-        if (g.name === 'pedal') await this.askObdPedal(link);
+        if (this.batching(now)) {
+            const b = this.batchG;
+            if (b.hold > now) return Math.min(500, b.hold - now);
+            b.at = now; this.askedAt = now; this.asked = b;
+            await this.askBatch(link);
+            // OBD only for what the DME doesn't give (each asks itself whether it is needed), and only when the batch was answered
+            if (b.okAt >= now) { await this.askObd(link); await this.askObdPedal(link); }
+        } else {
+            const { g, due, turn } = this.next(now);
+            if (due > now) return Math.min(500, due - now);
+            g.at = now; this.askedAt = now; this.asked = g; this.turn = turn;
+            await this.ask(link, g);
+            if (g.name === 'intake') await this.askObd(link);
+            if (g.name === 'pedal') await this.askObdPedal(link);
+        }
         if (now - this.rateT >= 2000) { this.rate = this.reads * 1000 / (now - this.rateT); this.reads = 0; this.rateT = now; }
         return 0;
     }
@@ -225,6 +317,12 @@ class Dme {
 
     /** This group got nothing: it waits, the others go on. */
     fail(g, why) {
+        if (!this.downAt) this.downAt = Date.now();
+        if (LINK_BUSY.test(why)) {
+            if (g.why !== why) this.note(g.name + ': ' + why);
+            g.why = why; g.hold = Date.now() + BUSY_MS;
+            return;
+        }
         g.misses++; g.why = why; this.missed++;
         g.hold = Date.now() + Math.min(HOLD_MAX, HOLD_MS * Math.pow(2, g.misses - 1));
         if (g.misses === 1) this.note(g.name + ': ' + why);
@@ -238,7 +336,18 @@ class Dme {
     }
 
     async ask(link, g) {
-        const now = Date.now(), ids = g.ids.filter((d) => !(now - (this.absent[d] || -Infinity) < RETRY_MS));
+        const now = Date.now(), out = g.ids.filter((d) => this.absent[d] !== undefined);
+        // the ones the DME refused: each alone again about once a second; one that answers is back in the request
+        if (out.length && now - Math.max(g.retryAt || 0, ...out.map((d) => this.absent[d])) >= GROUP_RETRY_MS) {
+            g.retryAt = now;
+            for (const d of out) {
+                const u = await this.read(link, [d]);
+                if (!u) { this.fail(g, this.why); return; }
+                const p = split(u, [d]);
+                if (p) this.store(p);
+            }
+        }
+        const ids = g.ids.filter((d) => this.absent[d] === undefined);
         if (!ids.length) return;
         if (ids.length > 1 && (g.multi !== false || now - g.multiAt >= MULTI_RETRY_MS)) {
             const u = await this.read(link, ids);
@@ -256,6 +365,57 @@ class Dme {
             return;
         }
         await this.each(link, g, ids);
+    }
+
+    /** The batch runs now (not the groups: ctx.batch false, or they have taken over for a while). */
+    batching(now) { return this.batch && now >= this.batchOff; }
+
+    /** The batch's identifiers: all of BATCH, or (all false) without the ones the DME refused, then 5814's next pedal. */
+    batchIds(all) {
+        const refused = (d) => this.absent[d] !== undefined;
+        const ids = BATCH.filter((d) => all || !refused(d));
+        if (!all && refused(0x5814)) { const p = PEDALS.find((d) => !refused(d)); if (p) ids.splice(2, 0, p); }
+        return ids;
+    }
+
+    /** The groups take over for MULTI_RETRY_MS, then the batch is tried again. */
+    groupsFor(why) {
+        this.batchOff = Date.now() + MULTI_RETRY_MS;
+        this.batchG.refusals = 0;
+        this.note('the groups for ' + MULTI_RETRY_MS / 1000 + ' s: ' + why);
+    }
+
+    /** Every value in one request (BATCH). */
+    async askBatch(link) {
+        const b = this.batchG, now = Date.now(), refused = Object.keys(this.absent).length > 0;
+        const retry = refused && ++this.batchN % RETRY_EVERY === 0;
+        let ids = this.batchIds(retry);
+        b.ids = ids;
+        if (!ids.length) return;
+        let u = await this.read(link, ids);
+        if (u && retry && !split(u, ids) && !(u[0] === 0x7F && (u[2] === 0x21 || u[2] === 0x22))) {
+            // the ones refused before still are: the same request again without them, at once (nothing is lost)
+            ids = this.batchIds(false);
+            b.ids = ids;
+            u = await this.read(link, ids);
+        }
+        if (!u) {
+            this.fail(b, this.why);
+            // no answer again and again: the batch, or the link? A group alone tells (it answers: the batch is too much)
+            if (b.misses % BATCH_PROBE === 0) {
+                const g = this.groups[0];
+                await this.ask(link, g);
+                if (g.okAt >= now) this.groupsFor('the batch gets no answer, a group does');
+            }
+            return;
+        }
+        const parts = split(u, ids);
+        if (parts) { this.store(parts); this.ok(b); b.refusals = 0; return; }
+        if (u[0] === 0x7F && (u[2] === 0x21 || u[2] === 0x22)) { this.fail(b, 'busy'); return; }      // busy, conditions: no refusal
+        // refused (one it hasn't got, too long: 13, 14), or not understood: each group once finds the identifier the DME
+        // hasn't got (each on its own if theirs refuse)
+        for (const g of this.groups) await this.ask(link, g);
+        if (++b.refusals >= MULTI_FAILS) this.groupsFor('the DME refuses the batch');
     }
 
     /** Intake air from OBD, every OBD_EVERY while 580F isn't read. */
@@ -308,19 +468,31 @@ class Dme {
 
     store(parts) {
         const t = Date.now();
+        this.downAt = 0;
         Object.keys(parts).forEach((k) => { this.raw[k] = { v: DIDS[k].v(parts[k]), t }; delete this.absent[k]; delete this.refused[k]; this.reads++; });
         // misfire counters: the first read is where they start from
         MISFIRES.forEach((d, i) => {
             const r = this.raw[d];
             if (r && r.t === t && (this.mfBase[i] === null || r.v < this.mfBase[i])) this.mfBase[i] = this.mfBase[i] === null ? r.v : 0;
         });
+        if ([0x554C].concat(ANGLES).some((d) => parts[d] !== undefined)) this.knock(t);
         if (this.said !== 'reading') this.note('reading');
     }
 
     /** A value read within its group's stale time, or null; with the time it was read. */
     get(did, now) {
         const r = this.raw[did];
-        return r && now - r.t < STALE[did] ? r : null;
+        if (!r) return null;
+        if (now - r.t < STALE[did]) return r;
+        // one the DME refuses (asked again about once a second) keeps its last value (values().old tells), and so do they
+        // all while nothing gets through; never a pedal
+        return PEDALS.indexOf(+did) < 0 && now - r.t < this.keep(did) ? r : null;
+    }
+
+    /** How long a value read at all stays on screen: its stale time; refused: for good; the link down: LINK_HOLD_MS. */
+    keep(did) {
+        if (this.absent[did] !== undefined) return Infinity;
+        return this.downAt ? Math.max(STALE[did], LINK_HOLD_MS) : STALE[did];
     }
 
     /** Intake air from 580F read within `age` ms, or null. */
@@ -329,22 +501,66 @@ class Dme {
         return r && now - r.t < age && r.v >= -45 ? r.v : null;
     }
 
-    /** Each cylinder's retard (deg, 0 or less) from the DME's mean retard kr (read at t) and the angles `as`. */
-    shares(kr, t, as) {
-        const one = as.every((a) => a && Math.abs(a.t - t) <= KNOCK_SPAN);
-        const mean = one ? as.reduce((x, a) => x + a.v, 0) / CYL : 0;
-        const deg = (r) => { const x = Math.round(r * 10) / 10; return x ? -x : 0; };
-        if (kr < KNOCK_NONE) {
-            if (one && t !== this.trimT) {
-                this.trimT = t;
-                this.trim = as.map((a, i) => { const d = a.v - mean; return this.trim ? this.trim[i] + (d - this.trim[i]) * TRIM_RATE : d; });
+    /**
+     * A reply with the mean retard or the angles (stored at t): who has the retard. A cylinder's angle is updated as it
+     * fires, so while the angles change fast (a shift, a cut, the pedal let off) one reply mixes old and new ones and
+     * tells nothing: the last confirmed retards stay. Coasting tells nothing either (the DME keeps its retard, the angles are all
+     * alike). Learnt only while the engine burns: the offsets while the DME takes nothing and the angles' mean held
+     * still; with retard, each cylinder's from its angle when none is earlier than the base, and only the part this
+     * reply and the one before agree on (a real retard lasts seconds, a mix one reply).
+     */
+    knock(t) {
+        const kr = this.raw[0x554C], as = ANGLES.map((d) => this.raw[d]);
+        if (!kr || !as.every((a) => a && Math.abs(a.t - kr.t) <= KNOCK_SPAN)) return;
+        const k = Math.abs(kr.v), mean = as.reduce((x, a) => x + a.v, 0) / CYL;
+        const p = this.get(0x4205, t), amb = this.get(0x4201, t), boost = p && amb ? (p.v - amb.v) / 1000 : null;
+        const pd = PEDALS.map((d) => this.get(d, t)).find((x) => x && x.v >= -2 && x.v <= 102);
+        // by the pedal (the boost stays up for a second once it is let off); by the boost only without a pedal value
+        const burns = pd ? pd.v >= FIRING_PEDAL : boost !== null && boost > FIRING_BOOST;
+        const prev = this.knockPrev, recent = !!prev && t - prev.t <= KNOCK_STEADY_MS;
+        const jump = recent && Math.abs(mean - prev.mean) > KNOCK_JUMP;
+        const band = boost !== null && boost >= TRIM_HEAVY ? 'heavy' : 'light';
+        this.knockPrev = { t, mean, r: null };
+        if (k < KNOCK_NONE) {
+            this.cylR = null;
+            const tr = this.trim[band];
+            if (burns && recent && !jump) {
+                // the mean of the first TRIM_FIRST (no single reply decides), then slowly along
+                const n = ++this.trimN[band], rate = Math.max(TRIM_RATE, 1 / n);
+                this.trim[band] = as.map((a, i) => { const d = a.v - mean; return tr ? tr[i] + (d - tr[i]) * rate : d; });
+                this.trimDirty = true; this.saveTrims(t);
             }
-            return new Array(CYL).fill(0);
+            return;
         }
-        if (!one) return new Array(CYL).fill(deg(kr));
-        const r = as.map((a, i) => Math.max(0, mean + kr + (this.trim ? this.trim[i] : 0) - a.v));
-        const sum = r.reduce((x, y) => x + y, 0);
-        return r.map((x) => deg(sum > 0 ? x * CYL * kr / sum : kr));
+        if (!burns || jump) return;
+        const tr = this.trim[band] || this.trim.light;
+        let r = as.map((a, i) => mean + k + (tr ? tr[i] : 0) - a.v);
+        // the earliest one below the base by no more than 554C's half step: that is the step (the real mean a bit more)
+        const lo = Math.min(...r);
+        if (lo < 0) { const up = Math.min(-lo, KR_HALF); r = r.map((x) => x + up); }
+        if (r.reduce((x, y) => x + Math.max(0, -y), 0) > KNOCK_EARLY) return;
+        const cur = this.knockPrev.r = r.map((x) => Math.max(0, x)), sum = cur.reduce((x, y) => x + y, 0);
+        // one reply is enough when it holds no more retard than the DME's own mean allows (a mix of old and new angles
+        // shows more, or cylinders earlier than the base: out above); so a retard seen in one reply between a reply
+        // from before it and a shift is not lost (10:40:51 on 2026-11-27: 2.9 deg on cylinder 2, then shown 0.4)
+        if (sum >= SHARE_MIN && sum <= CYL * (k + KR_HALF) + KNOCK_EARLY) { this.cylR = { r: cur, t }; return; }
+        if (!recent || !prev.r) return;
+        const both = cur.map((x, i) => Math.min(x, prev.r[i]));
+        if (both.reduce((x, y) => x + y, 0) >= SHARE_MIN) this.cylR = { r: both, t };
+    }
+
+    /**
+     * Each cylinder's retard (deg, 0 or less) with the DME's mean retard kr: what its angle confirmed (knock()), scaled
+     * down to six times kr (+ its half step) when they add up to more (the retard going back), never up; evenly (sure false) while
+     * none is confirmed within KNOCK_HOLD_MS, or the angles are not read now (`angles` false).
+     */
+    cylinders(kr, now, angles) {
+        const deg = (r) => { const x = Math.round(r * 10) / 10; return x ? -x : 0; };
+        if (kr < KNOCK_NONE) return { r: new Array(CYL).fill(0), sure: true };
+        const c = this.cylR;
+        if (!c || !angles || now - c.t > KNOCK_HOLD_MS) return { r: new Array(CYL).fill(deg(kr)), sure: false };
+        const most = CYL * (kr + KR_HALF), sum = c.r.reduce((x, y) => x + y, 0), f = sum > most ? most / sum : 1;
+        return { r: c.r.map((x) => deg(x * f)), sure: true };
     }
 
     values() {
@@ -366,28 +582,41 @@ class Dme {
             pedalFrom: did !== undefined ? hex4(did) : op ? op.from : null,
             boost: amb !== null && p !== null ? (p - amb) / 1000 : null,
             target: amb !== null && goal !== null ? (goal - amb) / 1000 : null,
-            iat: fresh !== null ? fresh : obd !== null ? obd : this.intake(now, STALE[0x580F]),
+            iat: fresh !== null ? fresh : obd !== null ? obd : this.intake(now, this.keep(0x580F)),
             gearbox: temp(0x4650),
-            kr: null, angle: ANGLES.map(v), retard: new Array(CYL).fill(null), misfire: new Array(CYL).fill(null),
+            kr: null, angle: ANGLES.map(v), retard: new Array(CYL).fill(null), retardSure: true, misfire: new Array(CYL).fill(null),
         };
         const kr = this.get(0x554C, now);
         if (kr) {
             out.kr = kr.v ? -Math.abs(kr.v) : 0;
-            out.retard = this.shares(Math.abs(kr.v), kr.t, ANGLES.map((d) => this.get(d, now)));
+            const s = this.cylinders(Math.abs(kr.v), now, ANGLES.every((d) => this.get(d, now)));
+            out.retard = s.r; out.retardSure = s.sure;
         }
         MISFIRES.forEach((d, i) => { const c = v(d); if (c !== null) out.misfire[i] = c - this.mfBase[i]; });
+        // old: a value shown from a read older than its stale time (one the DME refuses keeps its last): the screen dims it
+        const held = (d) => { const r = this.raw[d]; return !!r && now - r.t >= STALE[d]; };
+        out.old = {
+            boost: out.boost !== null && (held(0x4205) || held(0x4201)),
+            target: out.target !== null && (held(0x4201) || (p !== null && dev !== null ? held(0x4205) || held(0x4536) : held(0x4AB0))),
+            iat: out.iat !== null && fresh === null && obd === null && held(0x580F),
+            gearbox: out.gearbox !== null && held(0x4650),
+            kr: out.kr !== null && held(0x554C),
+            misfire: MISFIRES.map((d, i) => out.misfire[i] !== null && held(d)),
+        };
         return out;
     }
 
-    /** For the Developer logs page. */
+    /** How the values are read now (the tests). */
     state() {
         const now = Date.now();
+        const batching = this.batching(now);
         return {
-            multi: this.multi, rate: this.rate, said: this.said, notes: this.notes,
-            absent: Object.keys(this.absent).filter((d) => now - this.absent[d] < RETRY_MS).map((d) => hex4(+d)),
-            groups: this.groups.map((g) => ({ name: g.name, age: g.okAt ? now - g.okAt : null, misses: g.misses, why: g.why })),
+            mode: batching ? 'batch' : 'groups', batch: this.batchG.ids.length,
+            multi: this.multi, rate: this.rate, said: this.said,
+            absent: Object.keys(this.absent).map((d) => hex4(+d)),
+            groups: (batching ? [this.batchG] : this.groups).map((g) => ({ name: g.name, age: g.okAt ? now - g.okAt : null, misses: g.misses, why: g.why })),
         };
     }
 }
 
-module.exports = { Dme, GROUPS, DIDS, split };
+module.exports = { Dme, GROUPS, BATCH, DIDS, split };

@@ -5,7 +5,8 @@
  * For apps that only look at the car (Live Data). The Diag underneath is private to this
  * module, and every request passes check() first, so nothing else can leave the head unit:
  *
- *   0x22 <DID>...   ReadDataByIdentifier, one to MAX_DIDS (8) identifiers, to one control unit
+ *   0x22 <DID>...   ReadDataByIdentifier, one to MAX_DIDS (8) identifiers, to one control unit (a link made
+ *                   with opts.maxDids takes up to that many, at most MAX_DIDS_LIMIT: 20)
  *   0x22 F1 50      the same to all units at once (functional 0xDF): which units are there,
  *                   and their SGBD index (what BMW's diagnostic tools identify a unit by)
  *   0x01 / 0x09     OBD-II current data / vehicle information, one PID, to one unit
@@ -35,6 +36,7 @@ const { Diag, hex, NRC, ALL } = require('./diag');
 
 const READ = Object.freeze({ 0x22: 'ReadDataByIdentifier', 0x01: 'OBD current data', 0x09: 'OBD vehicle information' });
 const MAX_DIDS = 8;                   // identifiers in one 22 request
+const MAX_DIDS_LIMIT = 20;            // the most a link may be made for: what the S58's DME and the head unit took (2026-11-25)
 const DISCOVER = Object.freeze([0xF1, 0x50]);
 const LINKS = new WeakMap();          // ReadOnlyDiag -> its Diag, out of reach of the app
 
@@ -42,11 +44,12 @@ const byte = (b) => Number.isInteger(b) && b >= 0 && b <= 0xFF;
 const show = (n) => (Number.isInteger(n) ? hex(n) : String(n));
 
 /** Throws unless the request only reads (see the top of this file). Exported for the tests. */
-function check(target, sid, data, functional) {
+function check(target, sid, data, functional, maxDids) {
+    const most = Math.min(MAX_DIDS_LIMIT, maxDids || MAX_DIDS);
     if (!Array.isArray(data) || !data.every(byte)) throw new Error('read-only: bad request bytes');
     if (!byte(sid) || !READ[sid]) throw new Error('read-only: service ' + show(sid) + ' is not allowed');
     if (!byte(target)) throw new Error('read-only: bad address ' + show(target));
-    if (sid === 0x22 && (data.length < 2 || data.length > 2 * MAX_DIDS || data.length % 2)) throw new Error('read-only: 22 takes 1 to ' + MAX_DIDS + ' identifiers');
+    if (sid === 0x22 && (data.length < 2 || data.length > 2 * most || data.length % 2)) throw new Error('read-only: 22 takes 1 to ' + most + ' identifiers');
     if (sid !== 0x22 && data.length !== 1) throw new Error('read-only: ' + show(sid) + ' takes exactly one PID');
     if (functional !== (target === ALL)) throw new Error('read-only: 0xDF only as a functional request');
     if (functional && !(sid === 0x22 && data[0] === DISCOVER[0] && data[1] === DISCOVER[1])) {
@@ -69,6 +72,7 @@ class ReadOnlyDiag {
         this.gapMs = (opts && opts.gapMs) || 25;
         this.silentAfter = (opts && opts.silentAfter) || 5;
         this.limits = opts && opts.request;
+        this.maxDids = Math.min(MAX_DIDS_LIMIT, (opts && opts.maxDids) || MAX_DIDS);
         this.misses = {};             // address -> requests in a row without an answer
         this.stats = { sent: 0, replies: 0, missed: 0, silent: 0, blocked: 0, ms: 0, timed: 0 };
         this.chain = Promise.resolve();
@@ -93,7 +97,7 @@ class ReadOnlyDiag {
     /** Physical request (kit/dids.js calls this): the unit's reply bytes, or null. */
     physical(target, sid, data, timeoutMs, accept) {
         const d = Array.isArray(data) ? data.slice() : data;          // checked = sent: no change after the check
-        try { check(target, sid, d, false); } catch (e) { return this.blocked(e); }
+        try { check(target, sid, d, false, this.maxDids); } catch (e) { return this.blocked(e); }
         if (this.silent(target)) return Promise.resolve(null);
         return this.queue(async () => {
             this.stats.sent++;
@@ -119,7 +123,7 @@ class ReadOnlyDiag {
     }
 
     /**
-     * Several identifiers in one request (at most MAX_DIDS): the reply has each answered one with its
+     * Several identifiers in one request (at most this.maxDids): the reply has each answered one with its
      * data, in turn (62 <DID> <data> <DID> <data> ...; kit/sgbd.js split() takes it apart), or a refusal.
      */
     readMany(target, dids, timeoutMs) {
@@ -170,4 +174,4 @@ class ReadOnlyDiag {
     }
 }
 
-module.exports = { ReadOnlyDiag, check, READ, NRC, MAX_DIDS };
+module.exports = { ReadOnlyDiag, check, READ, NRC, MAX_DIDS, MAX_DIDS_LIMIT };

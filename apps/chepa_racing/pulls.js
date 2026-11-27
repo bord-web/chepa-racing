@@ -14,8 +14,9 @@
  * log (the last KEEP, newest first, kept in dataDir/pulls.json); a shorter stab of the throttle is
  * dropped and the last logged pull comes back on screen.
  *
- * The misfire counters are read only now and then, so a logged pull still takes in what they show for TAIL_MS
- * after it ended.
+ * A logged pull still takes in what the misfire counters show for TAIL_MS after it ended (a counter read in
+ * the reply after the one that ended it; all the DME's values come in one request about every 0.2 s, dme.js).
+ * Not longer: on the S58 the counters grow after the pedal is let off too, that's no misfire of the pull.
  *
  * The log switched off (opt.log false): no pull is caught and nothing is written; a pull in progress
  * is dropped.
@@ -29,7 +30,7 @@ const path = require('path');
 
 const CYL = 6, KEEP = 10;
 const STEP = 0.4;                 // deg: a deeper retard than the last sample by this much = one more knock event
-const START_MS = 300, END_MS = 700, TAIL_MS = 1500, LOST_MS = 10000;
+const START_MS = 300, END_MS = 700, TAIL_MS = 500, LOST_MS = 10000;
 const isNum = (x) => typeof x === 'number' && isFinite(x);
 
 class Pulls {
@@ -46,7 +47,7 @@ class Pulls {
 
     get recording() { return !!this.cur; }
 
-    /** One sample. t = ms; n = { pedal, rpm, speed, boost, iat, ethanol, map, retard[6], misfire[6] }; opt = { start (%), minS, log (default on) }. */
+    /** One sample. t = ms; n = { pedal, rpm, speed, boost, iat, ethanol, map, retard[6], retardSure, misfire[6] }; opt = { start (%), minS, log (default on) }. */
     feed(t, n, opt) {
         this.t = t;
         this._tail(t, n);
@@ -104,9 +105,11 @@ class Pulls {
         if (isNum(n.target) && !(n.target <= c.target)) c.target = n.target;
         if (isNum(n.iat) && !(n.iat <= c.iat)) c.iat = n.iat;
         if (isNum(n.kr) && n.kr < this.krFloor) c.kr = Math.min(c.kr, n.kr);
+        // a retard not shared out yet (dme.js retardSure false: each shows the mean) is no cylinder's own: only kr above takes it
+        const own = n.retardSure !== false;
         for (let i = 0; i < CYL; i++) {
             const v = r[i];
-            if (isNum(v)) {
+            if (own && isNum(v)) {
                 // the deepest retard: at a new knock event, or anywhere below what was left from before the pull
                 if (v <= this.prev[i] - STEP) { c.cyl[i].n++; c.cyl[i].max = Math.min(c.cyl[i].max, v); } else if (v < this.floor[i]) c.cyl[i].max = Math.min(c.cyl[i].max, v);
                 this.prev[i] = v;

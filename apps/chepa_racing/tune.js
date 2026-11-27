@@ -79,7 +79,7 @@ class Tune {
         this.misfire = new Array(CYL).fill(0);
         this.resetPeaks();
         this.hist = [];
-        this.now = { retard: this.retard, misfire: this.misfire, ethanol: null };
+        this.now = { retard: this.retard, misfire: this.misfire, ethanol: null, old: {} };
     }
 
     /**
@@ -137,6 +137,10 @@ class Tune {
             // ethanol: the DME's (ethanol.js, d.ethanol) on the car; simulated only in the demo
             ethanol: d.demo ? 37 + 0.4 * Math.sin(t / 200000) : num(d.ethanol),
             retard, misfire, demo: d.demo,
+            // the retard per cylinder is shared out from the angles (false: no share known, each shows the mean): drawn dim
+            retardSure: d.demo || d.retardSure !== false,
+            // which of the DME's values are old (dme.js values().old: refused now, the last reading shown): drawn dim
+            old: d.demo ? {} : (d.old || {}),
             // the engine's mean knock retard (deg, 0 or less): the DME's own number on the car
             kr: d.demo ? retard.reduce((a, b) => a + b, 0) / CYL : num(d.kr),
         };

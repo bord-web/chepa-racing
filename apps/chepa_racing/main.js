@@ -16,8 +16,6 @@
  *           the deepest retard, how often timing was pulled and misfires. "Log: on / off" (also a
  *           setting): off catches and records nothing, the cylinder tiles on Vitals show live values
  *   Maps    (from the map tile) maps 1-4 for MHD: tap a map, tap again to switch
- *   Dev logs  (a tab only with the setting "Dev logs tab") where this car keeps the fuel's ethanol: the
- *           DME's replies to every candidate (ethanol.js probe), raw, to be photographed with the cluster
  * On the car boost, its target, intake air, gearbox oil, knock retard and misfires come from the DME
  * (dme.js), the ethanol too (ethanol.js); the demo drive simulates them (tune.js).
  * No bar buttons besides the pager and Settings: the kit then draws no bar under the page.
@@ -39,13 +37,17 @@ const LOGO = require('./logo_art');
 
 const W = 1600, H = 520;
 const PAGES = ['vitals', 'boost', 'log'];
-const TAB_NAMES = { vitals: 'Vitals', boost: 'Boost', log: 'Log', dev: 'Dev logs' };
-const PROBE_MS = 5000;                   // Dev logs: the DME asked again this often while the page is open
+const TAB_NAMES = { vitals: 'Vitals', boost: 'Boost', log: 'Log' };
 const PEDAL_IF = 'de.bmw.powertrain.AcceleratorPedal';
 const GO = '#2fd27a';
 const CONFIRM_MS = 5000;
 const DIAL_HOLD = 333;                   // the boost dial's numbers: 3 a second, the car's samples come at 20 Hz
 const TILE_HOLD = 250;                   // the power and torque tiles' numbers: 4 a second
+const TEMP_HOLD = 500;                   // the temperatures: twice a second (read ~4.5 a second, 0.75 deg steps would flicker)
+// The ethanol is asked only with the Map and Ethanol tiles on Vitals (setting topTiles 'map'), never with Power and
+// Torque. STUB (2026-11-25): the car has no ethanol sensor yet, so no ethanol request goes at all, whatever the
+// tiles; true once a sensor is fitted (and the S58's identifier found)
+const ETHANOL_REQUESTS = false;
 const TILE_TOP = 1.1;                    // the tiles' scales end this far over the engine's maximum (setting)
 const TILE_LIT = 0.5;                    // a value at its peak fills the label from this part of the engine's maximum up
 const MAP_NAMES = { none: '', stock: 'Stock', valet: 'Valet', street: 'Street', s1: 'Stage 1', s2: 'Stage 2', s2p: 'Stage 2+',
@@ -76,10 +78,15 @@ mgu.run({
                 if (p !== null && p >= -2 && p <= 102) pedal.v = G.clamp(p, 0, 100);
             },
         }, ctx.log).then((s) => ctx.log.info('signal AcceleratorPedal ' + (s && s.error ? 'error: ' + s.error : 'subscribed'))).catch(() => {});
-        // the fuel's ethanol content from the DME (ethanol.js), on the car only
-        const eth = new Ethanol(ctx, () => !car.data().demo);
+        // nothing is asked of the car while the app's screen isn't shown (hidden, or covered by another screen): the
+        // owner's choice, 2026-11-25; pulls then aren't caught either. Back on screen the reading goes on at once. A
+        // pull in progress is read to its end under a popup (a call, a notification, the volume): only gone stops it
+        const shown = () => ui.isVisible('MAIN') && (ui.hasFocus('MAIN') || pulls.recording);
+        // the fuel's ethanol content from the DME (ethanol.js), on the car only, and only for the Map and Ethanol tiles
+        const ethWanted = () => ETHANOL_REQUESTS && settings.get('topTiles') === 'map';
+        const eth = new Ethanol(ctx, () => !car.data().demo && shown() && ethWanted());
         // boost, target, intake air, gearbox oil, knock retard and misfires from the DME (dme.js), over the same link
-        const dme = new Dme(ctx, () => !car.data().demo, () => eth._link());
+        const dme = new Dme(ctx, () => !car.data().demo && shown(), () => eth._link());
         car.onSample((d, t) => {
             const dv = d.demo ? null : dme.values();
             tune.feed(d.demo ? d : Object.assign({}, d, dv, { ethanol: eth.value, pedal: dv.pedal !== null || dme.linked ? dv.pedal : pedal.v }), t);
@@ -89,8 +96,8 @@ mgu.run({
             dme.pulling(pulls.recording);
         }, () => { tune.reset(); pulls.reset(); });
         let page = Math.max(0, PAGES.indexOf(settings.get('page')));
-        /** the pages in the header: Dev logs last, only with its setting on */
-        const pages = () => (settings.get('devTab') ? PAGES.concat('dev') : PAGES);
+        /** the pages in the header */
+        const pages = () => PAGES;
         let onMaps = false, pick = null;                 // the map page; a map tapped once (waits for the second tap)
 
         /** The pull log is on (setting; off: nothing is recorded to it). */
@@ -139,9 +146,11 @@ mgu.run({
             return { y0, y1, k: (y1 - y0) / 450 };
         }
 
-        function temperature(cv, t, u, i, d, v, now, R) {
-            // four blocks over the room; the bar (its head and scale, 108 px) in the middle of its block
-            const step = (R.y1 - R.y0 + 6) / 4, l = limits(d.set), b = band(v, l), x = 32, w = 460;
+        function temperature(cv, t, u, i, d, v, old, now, R) {
+            v = G.hold('temp.' + d.key, v, TEMP_HOLD);
+            // four blocks over the room; the bar (its head and scale, 108 px) in the middle of its block. An old value
+            // (refused by the DME now, its last reading): dim, and no yellow / red block
+            const step = (R.y1 - R.y0 + 6) / 4, l = limits(d.set), b = old ? 1 : band(v, l), x = 32, w = 460;
             const y = Math.round(R.y0 + i * step), h = Math.round(step - 6), by = y + Math.round((h - 108) / 2);
             // yellow / red: the whole block lights up (red pulses)
             if (b >= 2) {
@@ -151,15 +160,16 @@ mgu.run({
             }
             const max = Math.max(d.max, l.crit + 20);
             G.bar(cv, t, x, by, w, 108, {
-                label: d.label, value: u.T(v), unit: u.tU, decimals: 0, min: u.T(0), max: u.T(max), niceMax: true, color: GO,
-                valueColor: b >= 2 ? bandColor(t, b) : null,
-                zones: [{ from: u.T(-100), to: u.T(l.cold) - 1e-6, color: 'cold' }, { from: u.T(l.warn), to: u.T(l.crit), color: 'warn' }, { from: u.T(l.crit), to: u.T(500), color: 'crit' }],
+                label: d.label, value: u.T(v), unit: u.tU, decimals: 0, min: u.T(0), max: u.T(max), niceMax: true, color: old ? t.dim : GO,
+                valueColor: old ? t.dim : b >= 2 ? bandColor(t, b) : null,
+                // an old value: no zone colours either (a cold / warm zone's colour would cover the dim)
+                zones: old ? [] : [{ from: u.T(-100), to: u.T(l.cold) - 1e-6, color: 'cold' }, { from: u.T(l.warn), to: u.T(l.crit), color: 'warn' }, { from: u.T(l.crit), to: u.T(500), color: 'crit' }],
             });
         }
 
         function vitals(cv, t, n, u, now) {
             const R = vitalsRoom(cv);
-            TEMPS.forEach((d, i) => temperature(cv, t, u, i, d, n[d.key], now, R));
+            TEMPS.forEach((d, i) => temperature(cv, t, u, i, d, n[d.key], !!(n.old && n.old[d.key]), now, R));
             cv.fillRect(524, R.y0 + 8, 1, R.y1 - R.y0 - 10, withAlpha('#ffffff', 0.12));
             cv.fillRect(1076, R.y0 + 8, 1, R.y1 - R.y0 - 10, withAlpha('#ffffff', 0.12));
             const centre = settings.get('centre');
@@ -230,10 +240,12 @@ mgu.run({
             const cx = 800, cy = Math.round((R.y0 + R.y1) / 2) + 5, r = Math.min(Math.round(214 * R.k), cy - 70), sc = dial(u);
             // the arc and the target marker follow every sample; the boost number changes at most every DIAL_HOLD ms
             const b = u.P(n.boost), tg = u.P(n.target), at = Date.now(), peak = u.P(fallBoost.feed(n.peak, at)), tgPeak = u.P(fallTarget.feed(n.targetPeak, at));
+            // an old boost (refused by the DME now, its last reading): the arc and the number dim
+            const old = !!(n.old && n.old.boost);
             G.radial(cv, t, cx, cy, r, Object.assign({
                 value: b, readout: G.hold('d.b', b, DIAL_HOLD), decimals: u.pD, label: 'Boost', unit: u.pU, peak, showPeak: false, limit: u.maxBoost * 0.9,
                 zones: [{ from: u.maxBoost * 0.9, to: sc.max, color: 'crit', tintOnly: true }],
-            }, sc));
+            }, sc, old ? { hot: false, color: t.dim, valueColor: t.dim } : {}));
             dialScale(cv, t, u, cx, cy, r);
             const rimAngle = (v) => -135 + G.clamp((v - sc.min) / (sc.max - sc.min), 0, 1) * 270;
             const rimLine = (v, c, half) => {
@@ -346,15 +358,19 @@ mgu.run({
             const f = Math.min(1.15, ch / 138), fs = Math.round(64 * f);
             for (let i = 0; i < CYL; i++) {
                 const x = gx + (i % 3) * (cw + 10), y = gy + Math.floor(i / 3) * (ch + 10);
-                const r6 = n.retard[i], mf = n.misfire[i], l = cylLevel(r6, mf), c = levelColor(t, l);
+                // old (refused by the DME now, the last reading): the number dim, the tile not tinted by it
+                const oldR = !!(n.old && n.old.kr), oldM = !!(n.old && n.old.misfire && n.old.misfire[i]);
+                // no share known yet (dme.js retardSure): each tile shows the DME's mean, its number dim
+                const evenR = n.retardSure === false;
+                const r6 = n.retard[i], mf = n.misfire[i], l = cylLevel(oldR ? null : r6, oldM ? null : mf), c = levelColor(t, l);
                 cv.roundRect(x, y, cw, ch, 12, withAlpha(l ? c : '#ffffff', l ? 0.22 : 0.05));
                 if (l) cv.strokeRoundRect(x, y, cw, ch, 12, 2, withAlpha(c, 0.8));
                 cv.text('CYL ' + (i + 1), x + 14, y + 28, 18, t.dim, { font: 'bold', spacing: 1.5 });
-                cv.text(mf > 0 ? 'MF ' + mf : '', x + cw - 14, y + 28, 18, l ? c : t.text, { align: 'right', font: 'bold', spacing: 1 });
+                cv.text(mf > 0 ? 'MF ' + mf : '', x + cw - 14, y + 28, 18, oldM ? t.dim : l ? c : t.text, { align: 'right', font: 'bold', spacing: 1 });
                 const v = G.fmt(r6, 1), vw = cv.textWidth(v, fs, { font: 'num' }), vy = y + Math.round(ch / 2 + 31 * f);
-                cv.text(v, x + cw / 2 - 8, vy, fs, l ? c : t.text, { align: 'center', font: 'num' });
+                cv.text(v, x + cw / 2 - 8, vy, fs, oldR || evenR ? t.dim : l ? c : t.text, { align: 'center', font: 'num' });
                 cv.text('°', x + cw / 2 - 8 + vw / 2 + 2, vy - Math.round(22 * f), Math.round(28 * f), t.dim);
-                cv.text(mf > 0 ? 'MISFIRE' : 'RETARD', x + cw / 2, y + ch - 12, 15, mf > 0 ? (l ? c : t.text) : t.dim, { align: 'center', font: 'bold', spacing: 2 });
+                cv.text(mf > 0 ? 'MISFIRE' : 'RETARD', x + cw / 2, y + ch - 12, 15, mf > 0 && !oldM ? (l ? c : t.text) : t.dim, { align: 'center', font: 'bold', spacing: 2 });
             }
         }
 
@@ -420,8 +436,8 @@ mgu.run({
             const pct = (v, m) => (G.isNum(v) && m ? v / m : null);
             // the numbers in a row; torque and power with their share of the engine's maximum (settings)
             [
-                ['Actual', G.fmt(G.hold('b.a', u.P(n.boost), 150), u.pD), u.pU, act],
-                ['Target', G.fmt(u.P(n.target), u.pD), u.pU, t.text],
+                ['Actual', G.fmt(G.hold('b.a', u.P(n.boost), 150), u.pD), u.pU, n.old && n.old.boost ? t.dim : act],
+                ['Target', G.fmt(u.P(n.target), u.pD), u.pU, n.old && n.old.target ? t.dim : t.text],
                 ['Deviation', G.isNum(dev) ? (dev > 0 ? '+' : '') + G.fmt(dev, u.pD) : '--', u.pU, G.isNum(dev) && Math.abs(dev) > (u.psi ? 2 : 0.15) ? t.warn : t.text],
                 ['Peak', G.fmt(u.P(n.peak), u.pD), u.pU, t.dim],
                 ['Torque', G.fmt(G.hold('b.tq', n.torque, 150), 0), 'Nm', t.text, pct(n.torque, maxT)],
@@ -514,48 +530,6 @@ mgu.run({
             G.button(cv, t, 1376, bottom - 56, 200, 56, 'Back', () => { onMaps = false; pick = null; return render(); }, { key: 'mapsBack' });
         }
 
-        /* ---------------- Dev logs: where the car has the ethanol content ---------------- */
-        const probe = () => eth.probe().then(repaint).catch((e) => ctx.log.warn('probe: ' + e));
-        function devPage(cv, t, n, now) {
-            const bottom = G.pageBottom(cv) - 8, ls = eth.linkState(), st = ls.stats;
-            const ago = (ms) => (ms ? Math.round((now - ms) / 1000) + ' s ago' : 'never');
-            if (!eth.probing && now - eth.probedAt > PROBE_MS) probe();
-            cv.text('DEV LOGS · FLEX FUEL', 40, 80, 22, t.dim, { font: 'bold', spacing: 2.5 });
-            cv.text('Chepa Racing ' + ctx.spec.version + ' · ' + clock(now) + ' · photograph this page and the cluster together', 350, 80, 20, t.dim);
-            G.button(cv, t, 1376, 50, 200, 44, eth.probing ? 'Reading…' : 'Read again', () => { probe(); return render(); }, { key: 'devProbe' });
-            cv.text('Data: ' + (n.demo ? 'DEMO' : 'CAR') + '    Diagnostic link: ' + ls.state +
-                (st ? '    requests ' + st.sent + ', answers ' + st.replies + ', no answer ' + st.missed + ', busy ' + (ls.busy || 0) : ''), 40, 122, 22, t.text, { font: 'bold' });
-            cv.text('App shows ' + ethText(n.ethanol) + (eth.source ? ' (from ' + eth.source + ', ' + ago(eth.t) + ')' : ' (no value from the DME)') +
-                '    ·    DME asked ' + ago(eth.probedAt), 40, 154, 22, G.isNum(n.ethanol) ? GO : t.warn, { font: 'bold' });
-            // the live values from the DME (dme.js): how they are read, and what they are now
-            const ds = dme.state(), dv = dme.values(), f = (v, d) => G.fmt(v, d);
-            cv.text('DME live: ' + (ds.said || 'not asked yet') + (ds.multi === true ? ', several a request' : ds.multi === false ? ', one a request' : '') +
-                ', ' + ds.rate.toFixed(1) + ' values/s' + (ds.absent.length ? ', not given: ' + ds.absent.join(' ') : '') +
-                '    ·    boost ' + f(dv.boost, 2) + ' / ' + f(dv.target, 2) + ' bar, intake ' + f(dv.iat, 1) + ' °C, gearbox ' + f(dv.gearbox, 0) +
-                ' °C, knock ' + f(dv.kr, 1) + '°, angles ' + dv.angle.map((a) => f(a, 1)).join(' '), 40, 186, 20,
-                G.isNum(dv.boost) ? GO : t.warn, { font: 'bold' });
-            // each group of values on its own: how long ago it answered, or why it doesn't
-            cv.text('Pedal ' + f(n.pedal, 0) + ' %' + (dv.pedalFrom ? ' (' + dv.pedalFrom + ')' : '') + '    Groups:  ' + ds.groups.map((g) => g.name + ' ' + (g.misses ? g.why + ' x' + g.misses : g.age === null ? '-' : (g.age / 1000).toFixed(1) + ' s')).join('  ·  '),
-                40, 216, 20, ds.groups.some((g) => g.misses) ? t.warn : t.dim, { font: 'bold' });
-            // the replies: one row per request (ethanol.js PROBES), under them the last notes
-            const cols = [['Request', 40], ['What', 190], ['Reply bytes', 560], ['Value', 1090]];
-            const notes = eth.notes.concat(ds.notes).sort((a, b) => a[0] - b[0]).slice(-3), top = 256, nTop = bottom - notes.length * 24;
-            cols.forEach(([h, x]) => cv.text(h.toUpperCase(), x, top - 8, 15, t.dim, { font: 'bold', spacing: 1.5 }));
-            cv.fillRect(32, top, 1544, 1, withAlpha('#ffffff', 0.2));
-            const rows = eth.probed || [], rh = Math.min(34, (nTop - top - 8) / Math.max(1, rows.length));
-            if (!rows.length) cv.text(eth.probing ? 'Asking the DME…' : 'Not asked yet', 40, top + 36, 22, t.dim);
-            rows.forEach((r, i) => {
-                const y = top + i * rh, base = y + rh * 0.72;
-                if (i % 2) cv.fillRect(32, y, 1544, rh, withAlpha('#ffffff', 0.03));
-                const bad = /^refused/.test(r.value), none = !r.reply;
-                cv.text(r.req, cols[0][1], base, 20, t.text, { font: 'bold' });
-                cv.text(r.what, cols[1][1], base, 20, t.text);
-                cv.text(r.reply || '-', cols[2][1], base, 18, t.dim);
-                cv.text(r.value, cols[3][1], base, 20, bad ? t.warn : none ? t.dim : GO, { font: 'bold' });
-            });
-            notes.forEach(([ms, s], i) => cv.text(clock(ms) + '  ' + s, 40, nTop + 18 + i * 24, 18, t.dim));
-        }
-
         function render() {
             const t = ctx.theme(), n = tune.now, u = units(settings), now = Date.now(), pg = pages();
             if (page >= pg.length) page = 0;
@@ -563,11 +537,11 @@ mgu.run({
             if (onMaps) mapsPage(cv, t, u, now);
             else if (pg[page] === 'boost') boostPage(cv, t, n, u);
             else if (pg[page] === 'log') logPage(cv, t, u, now);
-            else if (pg[page] === 'dev') devPage(cv, t, n, now);
             else vitals(cv, t, n, u, now);
-            const badge = 'MAP ' + (maps.map || '-') + ' · ' + ethText(n.ethanol);
+            // the map and ethanol in the header only with the Map and Ethanol tiles on Vitals (as the tiles themselves)
+            const badge = settings.get('topTiles') !== 'power' && { text: 'MAP ' + (maps.map || '-') + ' · ' + ethText(n.ethanol), color: 'accent2' };
             G.frame(cv, t, pg.map((p) => TAB_NAMES[p]), onMaps ? -1 : page, [n.demo && { text: 'DEMO' },
-                pulls.recording && { text: 'PULL', color: 'crit' }, { text: badge, color: 'accent2' }]);
+                pulls.recording && { text: 'PULL', color: 'crit' }, badge]);
             return ui.image('MAIN_GFX', cv);
         }
 

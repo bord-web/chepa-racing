@@ -210,9 +210,10 @@ function radialLive(cv, t, cx, cy, r, g, min, max, thick, v, sv, f) {
         const pa = (a0 + clamp((g.peak - min) / (max - min), 0, 1) * 270) * Math.PI / 180;
         cv.line(cx + Math.sin(pa) * (r - thick), cy - Math.cos(pa) * (r - thick), cx + Math.sin(pa) * (r + 10), cy - Math.cos(pa) * (r + 10), 3, t.accent2);
     }
-    // g.readout: the number shown when it isn't the arc's value (e.g. G.hold: the number changes slower than the arc)
+    // g.readout: the number shown when it isn't the arc's value (e.g. G.hold: the number changes slower than the arc);
+    // g.valueColor: its colour (theme key or #hex), e.g. dim for an old value
     const big = Math.round(r * 0.62), rv = g.readout !== undefined ? g.readout : v;
-    cv.text(fmt(rv, g.decimals), cx, cy + big * 0.32, big, isNum(rv) ? t.text : t.dim, { align: 'center', font: 'num' });
+    cv.text(fmt(rv, g.decimals), cx, cy + big * 0.32, big, g.valueColor ? t[g.valueColor] || g.valueColor : isNum(rv) ? t.text : t.dim, { align: 'center', font: 'num' });
     if (isNum(g.peak) && g.showPeak !== false) cv.text('PEAK ' + fmt(g.peak, g.decimals), cx, cy + r * 0.82 + 32, 22, t.accent2, { align: 'center', font: 'label', spacing: 1 });
 }
 
